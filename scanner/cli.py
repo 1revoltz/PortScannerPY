@@ -3,7 +3,7 @@ import socket
 import sys
 import time
 
-from .core import scan_ports
+from .core import scan_ports_threaded
 from .ports import parse_ports, TOP_PORTS
 
 
@@ -42,6 +42,23 @@ def positive_float(text):
     return value
 
 
+MAX_WORKERS = 500
+
+
+def workers_count(text):
+    """argparse type: number of worker threads, between 1 and MAX_WORKERS."""
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid number: '{text}'") from None
+
+    # each thread holds an open socket; too many hit the open-files limit (ulimit -n)
+    if not 1 <= n <= MAX_WORKERS:
+        raise argparse.ArgumentTypeError(f"must be between 1 and {MAX_WORKERS}")
+
+    return n
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="scanner",
@@ -69,6 +86,12 @@ def build_parser():
         default=0.5,
         help="connection timeout in seconds (default: 0.5)",
     )
+    parser.add_argument(
+        "-w", "--workers",
+        type=workers_count,
+        default=100,
+        help=f"number of concurrent threads, 1 = sequential (default: 100, max {MAX_WORKERS})",
+    )
     return parser
 
 
@@ -85,12 +108,12 @@ def main():
         print(f"Error: could not resolve host '{args.target}'", file=sys.stderr)
         sys.exit(1)
 
-    print(f"Scanning {target} ({len(ports)} ports)...")
+    print(f"Scanning {target} ({len(ports)} ports, {args.workers} workers)...")
     start = time.perf_counter()
 
     # Ctrl+C -> KeyboardInterrupt; 130 is the standard "interrupted" exit code
     try:
-        open_ports = scan_ports(target, ports, args.timeout)
+        open_ports = scan_ports_threaded(target, ports, args.timeout, args.workers)
     except KeyboardInterrupt:
         print("\nScan interrupted by user.", file=sys.stderr)
         sys.exit(130)
