@@ -3,7 +3,7 @@ import socket
 import sys
 import time
 
-from .core import scan_ports_threaded
+from .core import scan_ports_async, scan_ports_threaded
 from .ports import parse_ports, TOP_PORTS
 
 
@@ -90,7 +90,13 @@ def build_parser():
         "-w", "--workers",
         type=workers_count,
         default=100,
-        help=f"number of concurrent threads, 1 = sequential (default: 100, max {MAX_WORKERS})",
+        help=f"number of concurrent connections, 1 = sequential (default: 100, max {MAX_WORKERS})",
+    )
+    parser.add_argument(
+        "-m", "--mode",
+        choices=["threads", "async"],
+        default="threads",
+        help="concurrency engine: thread pool or asyncio (default: threads)",
     )
     return parser
 
@@ -108,12 +114,15 @@ def main():
         print(f"Error: could not resolve host '{args.target}'", file=sys.stderr)
         sys.exit(1)
 
-    print(f"Scanning {target} ({len(ports)} ports, {args.workers} workers)...")
+    print(f"Scanning {target} ({len(ports)} ports, {args.mode}, {args.workers} workers)...")
     start = time.perf_counter()
 
     # Ctrl+C -> KeyboardInterrupt; 130 is the standard "interrupted" exit code
     try:
-        open_ports = scan_ports_threaded(target, ports, args.timeout, args.workers)
+        if args.mode == "async":
+            open_ports = scan_ports_async(target, ports, args.timeout, args.workers)
+        else:
+            open_ports = scan_ports_threaded(target, ports, args.timeout, args.workers)
     except KeyboardInterrupt:
         print("\nScan interrupted by user.", file=sys.stderr)
         sys.exit(130)
