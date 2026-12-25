@@ -1,2 +1,4 @@
 __pycache__/
 CLAUDE.md
+.venv/
+.pytest_cache/

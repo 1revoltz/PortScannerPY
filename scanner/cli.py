@@ -1,10 +1,14 @@
 import argparse
-import socket
 import sys
 import time
 
+from rich.console import Console
+
+from .banner import grab_banners, service_name
 from .core import scan_ports_async, scan_ports_threaded
+from .output import print_results, write_json
 from .ports import parse_ports, TOP_PORTS
+from .targets import discover_hosts, expand_target, is_network
 
 
 def port_spec(text):
@@ -64,7 +68,7 @@ def build_parser():
         prog="scanner",
         description="Simple TCP connect port scanner.",
     )
-    parser.add_argument("target", help="hostname or IP address to scan")
+    parser.add_argument("target", help="hostname, IPv4 address or CIDR network to scan")
 
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
@@ -98,7 +102,44 @@ def build_parser():
         default="threads",
         help="concurrency engine: thread pool or asyncio (default: threads)",
     )
+    parser.add_argument(
+        "-b", "--banners",
+        action="store_true",
+        help="connect to open ports again and show what they answer",
+    )
+    parser.add_argument(
+        "--banner-timeout",
+        type=positive_float,
+        default=3.0,
+        metavar="SECONDS",
+        help="how long to wait for each banner (default: 3.0)",
+    )
+    parser.add_argument(
+        "--no-discovery",
+        action="store_true",
+        help="scan every address of a network, even those that seem down",
+    )
+    parser.add_argument(
+        "-o", "--output",
+        metavar="FILE",
+        help="also save the results as JSON (overwrites FILE)",
+    )
     return parser
+
+
+def scan_host(host, ports, args):
+    """Scan one host and return a list of dicts describing its open ports."""
+    scan = scan_ports_async if args.mode == "async" else scan_ports_threaded
+    open_ports = scan(host, ports, args.timeout, args.workers)
+
+    banners = {}
+    if args.banners:
+        banners = grab_banners(host, open_ports, args.banner_timeout, args.workers)
+
+    return [
+        {"port": port, "service": service_name(port), "banner": banners.get(port)}
+        for port in open_ports
+    ]
 
 
 def main():
@@ -107,31 +148,42 @@ def main():
     # --top-ports wins when given; otherwise args.ports holds -p or its default
     ports = TOP_PORTS[:args.top_ports] if args.top_ports else args.ports
 
-    # Invalid host / DNS failure -> socket.gaierror
     try:
-        target = socket.gethostbyname(args.target)
-    except socket.gaierror:
-        print(f"Error: could not resolve host '{args.target}'", file=sys.stderr)
+        hosts = expand_target(args.target)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    print(f"Scanning {target} ({len(ports)} ports, {args.mode}, {args.workers} workers)...")
+    console = Console()
     start = time.perf_counter()
 
     # Ctrl+C -> KeyboardInterrupt; 130 is the standard "interrupted" exit code
     try:
-        if args.mode == "async":
-            open_ports = scan_ports_async(target, ports, args.timeout, args.workers)
-        else:
-            open_ports = scan_ports_threaded(target, ports, args.timeout, args.workers)
+        # A single host was chosen on purpose, so it is scanned even if it seems down
+        if is_network(args.target) and not args.no_discovery:
+            total = len(hosts)
+            print(f"Looking for live hosts among {total} addresses...")
+            hosts = discover_hosts(hosts, args.timeout, args.workers)
+            print(f"{len(hosts)} of {total} addresses answered.")
+
+        results = {}
+        for host in hosts:
+            print(f"Scanning {host} ({len(ports)} ports, {args.mode}, {args.workers} workers)...")
+            results[host] = scan_host(host, ports, args)
     except KeyboardInterrupt:
         print("\nScan interrupted by user.", file=sys.stderr)
         sys.exit(130)
 
     elapsed = time.perf_counter() - start
 
-    if open_ports:
-        for port in open_ports:
-            print(f"Port {port}: open")
-    else:
-        print("No open ports found.")
+    print_results(console, results, args.banners)
     print(f"Total time: {elapsed:.2f}s")
+
+    # Saved last, so a bad path never hides results that are already on screen
+    if args.output:
+        try:
+            write_json(args.output, results, elapsed)
+        except OSError as e:
+            print(f"Error: could not write '{args.output}': {e.strerror}", file=sys.stderr)
+            sys.exit(1)
+        print(f"Results saved to {args.output}")
